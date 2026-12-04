@@ -359,7 +359,7 @@ function applyTemplate(template) {
   fillSourceOptions(recipe.source, true);
   features = recipe.features.map((feature) => ({ ...copy(feature), choices: Object.entries(feature.choices) }));
   renderFeatures();
-  recipeOutput = outputEditor($("recipe-output"), template.export_spec, recipeExportSources, invalidatePreview);
+  recipeOutput = outputEditor($("recipe-output"), template.export_spec, recipeExportSources, invalidatePreview, () => features);
   invalidatePreview(true);
 }
 
@@ -446,6 +446,7 @@ function renderFeatures() {
       }
       if (feature.kind === "score" && !feature.levels.length) feature.levels = ["", ""];
       renderFeatures();
+      recipeOutput?.updateSources();
       host.children[index].querySelector("select").focus();
       invalidatePreview();
     });
@@ -488,11 +489,12 @@ function renderChoiceFields(card, feature) {
       const row = node("div", "option-row");
       const label = inputField("ラベル " + (index + 1), key, { maxLength: 256 });
       const detail = inputField("説明", description, { maxLength: 4000 });
-      label.input.addEventListener("input", () => { feature.choices[index][0] = label.input.value; });
+      label.input.addEventListener("input", () => { feature.choices[index][0] = label.input.value; recipeOutput?.updateSources(); });
       detail.input.addEventListener("input", () => { feature.choices[index][1] = detail.input.value; });
       const remove = controlButton("削除", "quiet compact", () => {
         feature.choices.splice(index, 1);
         render();
+        recipeOutput?.updateSources();
         list.querySelector("input").focus();
         invalidatePreview();
       });
@@ -524,6 +526,7 @@ function renderLevelFields(card, feature) {
       detail.input.addEventListener("input", () => { feature.levels[index] = detail.input.value; });
       const remove = controlButton("削除", "quiet compact", () => {
         feature.levels.splice(index, 1);
+        recipeOutput?.updateSources();
         if (feature.minimum !== null && Number(feature.minimum) > feature.levels.length - 1) feature.minimum = null;
         render();
         list.querySelector("input").focus();
@@ -537,6 +540,7 @@ function renderLevelFields(card, feature) {
     const add = controlButton("＋ レベル", "secondary compact", () => {
       feature.levels.push("");
       render();
+      recipeOutput?.updateSources();
       list.children[feature.levels.length - 1].querySelector("input").focus();
       invalidatePreview();
     });
@@ -657,7 +661,22 @@ function recipeExportSources(grain) {
   return exportSources({ features }, sourceColumns, grain);
 }
 
-function outputEditor(host, spec, getSources, onChange = () => {}) {
+// Export predicates select saved feature values, never a new model call.
+const filterOperators = {
+  choice: [["eq", "等しい"]],
+  multi_label: [["contains", "ラベルを含む"]],
+  boolean: [["eq", "等しい"]],
+  score: [["gte", "以上"], ["lte", "以下"]],
+};
+const knownOperators = [["is_known", "値が確定"], ["is_unknown", "値が未確定"]];
+function filterChoices(feature) {
+  const entries = Array.isArray(feature.choices) ? feature.choices : Object.entries(feature.choices ?? {});
+  return entries.filter(([key]) => key.trim()).map(([key, desc]) => [key, desc ? key + " · " + desc : key]);
+}
+function operatorsFor(feature) {
+  return feature ? [...(filterOperators[feature.kind] ?? []), ...knownOperators] : [];
+}
+function outputEditor(host, spec, getSources, onChange = () => {}, getFeatures = () => []) {
   const initial = copy(spec);
   const output = {
     format: selectField("ファイル形式", [["jsonl", "JSONL"], ["csv", "CSV"], ["parquet", "Parquet"]], initial.format),
@@ -667,7 +686,7 @@ function outputEditor(host, spec, getSources, onChange = () => {}) {
     selection: selectField("出力する注釈", [
       ["reviewed", "人が承認した注釈"], ["accepted", "採用済み（自動採用を含む）"], ["all", "すべての注釈"],
     ], initial.selection),
-    empty: check("対象がない本文も含める", initial.include_empty),
+    empty: check("選択条件に一致する注釈がない本文も含める（空配列）", initial.include_empty),
     csv: check("CSV の数式として解釈されるセルをエスケープ", initial.csv_escape_formulas ?? true),
     split: check("学習・検証・テストに分割する", initial.split.enabled),
     train: inputField("学習の比率", initial.split.train, { type: "number", min: 0, max: 1, step: "any" }),
@@ -676,7 +695,106 @@ function outputEditor(host, spec, getSources, onChange = () => {}) {
     seed: inputField("分割のシード", initial.split.seed, { maxLength: 100 }),
   };
   let columns = initial.columns;
+  let filters = initial.filters ?? [];
   let sourceControls = [];
+  const filterMode = selectField("絞り込み条件の結合", [["all", "すべて一致（AND）"], ["any", "いずれか一致（OR）"]], initial.filter_mode ?? "all");
+  const filterDetails = node("details", "subdetails");
+  const filterList = node("div", "filter-list");
+  filterDetails.append(node("summary", "", "特徴値で出力を絞り込む"), node("p", "hint",
+    "保存した注釈の値から必要な箇所だけを選びます。モデルの再実行はありません。未確定は否定やゼロではありません。"),
+    filterMode.wrapper, filterList);
+  filterDetails.open = filters.length > 0;
+  function availableFeatures() {
+    return getFeatures().filter((f) => f.id);
+  }
+  function renderFilters() {
+    const definitions = availableFeatures();
+    filterList.replaceChildren();
+    filterMode.wrapper.hidden = !filters.length;
+    filters.forEach((condition, index) => {
+      const feature = definitions.find((f) => f.id === condition.feature_id);
+      const row = node("div", "feature-filter-row");
+      const fields = node("div", "field-grid three");
+      const target = selectField("絞り込み対象", [], condition.feature_id);
+      setOptions(target.input, [["", "特徴を選択"], ...definitions.map((f) => [f.id, f.name || f.id])],
+        condition.feature_id, "使用できない特徴 · " + condition.feature_id);
+      target.input.dataset.filterField = "";
+      const ops = operatorsFor(feature);
+      const op = selectField("条件", [], condition.op);
+      setOptions(op.input, ops, condition.op, "使用できない条件 · " + condition.op);
+      op.input.dataset.filterOp = "";
+      target.input.addEventListener("change", () => {
+        condition.feature_id = target.input.value;
+        const next = availableFeatures().find((f) => f.id === condition.feature_id);
+        condition.op = operatorsFor(next)[0]?.[0] ?? "is_known";
+        condition.value = null;
+        renderFilters();
+        onChange();
+      });
+      op.input.addEventListener("change", () => {
+        condition.op = op.input.value;
+        condition.value = null;
+        renderFilters();
+        onChange();
+      });
+      fields.append(target.wrapper, op.wrapper);
+      if (feature && !["is_known", "is_unknown"].includes(condition.op)) {
+        let value;
+        if (feature.kind === "score") {
+          value = inputField("値", condition.value, {type: "number", min: 0, max: feature.levels.length - 1, step: "any"});
+          value.input.addEventListener("input", () => {
+            condition.value = value.input.value === "" || !value.input.validity.valid ? null : value.input.valueAsNumber;
+          });
+        } else if (feature.kind === "boolean") {
+          value = selectField("値", [["", "選択"], ["true", "はい"], ["false", "いいえ"]], condition.value == null ? "" : String(condition.value));
+          value.input.addEventListener("change", () => {
+            condition.value = value.input.value === "" ? null : value.input.value === "true";
+          });
+        } else {
+          value = selectField("値", [], condition.value ?? "");
+          setOptions(value.input, [["", "ラベルを選択"], ...filterChoices(feature)], condition.value ?? "", "使用できないラベル · " + condition.value);
+          value.input.addEventListener("change", () => { condition.value = value.input.value || null; });
+        }
+        value.input.dataset.filterValue = "";
+        fields.append(value.wrapper);
+      }
+      const remove = controlButton("条件を削除", "quiet compact", () => {
+        filters.splice(index, 1);
+        renderFilters();
+        onChange();
+      });
+      row.append(fields, remove);
+      filterList.append(row);
+    });
+    const add = controlButton("＋ 絞り込み条件", "secondary compact", () => {
+      const feature = availableFeatures()[0];
+      if (!feature) return;
+      filters.push({ feature_id: feature.id, op: operatorsFor(feature)[0][0], value: null });
+      renderFilters();
+      filterDetails.open = true;
+      filterList.querySelectorAll("[data-filter-field]")[filters.length - 1].focus();
+      onChange();
+    });
+    add.disabled = filters.length >= 32 || !definitions.length;
+    filterList.append(add);
+  }
+  function readFilters() {
+    const definitions = availableFeatures();
+    return filters.map((condition) => {
+      const feature = definitions.find((f) => f.id === condition.feature_id);
+      if (!feature || !operatorsFor(feature).some(([op]) => op === condition.op)) {
+        throw new Error("絞り込み対象・条件を確認してください: " + condition.feature_id);
+      }
+      const value = condition.value;
+      const known = ["is_known", "is_unknown"].includes(condition.op);
+      const valid = known ? value == null :
+        feature.kind === "score" ? typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= feature.levels.length - 1 :
+        feature.kind === "boolean" ? typeof value === "boolean" :
+        filterChoices(feature).some(([key]) => key === value);
+      if (!valid) throw new Error("絞り込み条件の値を確認してください: " + condition.feature_id);
+      return {...condition};
+    });
+  }
   const formatRow = node("div", "field-grid three");
   formatRow.append(output.grain.wrapper, output.format.wrapper, output.selection.wrapper);
   const grainNote = node("p", "hint");
@@ -688,7 +806,7 @@ function outputEditor(host, spec, getSources, onChange = () => {}) {
   splitFields.append(splitGrid, output.seed.wrapper, node("p", "hint", "同じグループや同一の本文は同じ分割に配置されます。"));
   details.append(node("summary", "", "学習用データの分割"), output.split.wrapper, splitFields);
   details.open = output.split.input.checked;
-  host.replaceChildren(formatRow, grainNote, output.empty.wrapper, output.csv.wrapper, list, details);
+  host.replaceChildren(formatRow, grainNote, output.empty.wrapper, output.csv.wrapper, filterDetails, list, details);
 
   function updateSources() {
     const entries = getSources(output.grain.input.value);
@@ -696,6 +814,7 @@ function outputEditor(host, spec, getSources, onChange = () => {}) {
       const previous = column.source;
       setOptions(input, [["", "参照元を選択"], ...entries], previous, "使用できません · " + previous);
     });
+    renderFilters();
     return entries;
   }
   function visibility() {
@@ -784,6 +903,7 @@ function outputEditor(host, spec, getSources, onChange = () => {}) {
     }
     return {
       grain, format: output.format.input.value, selection: output.selection.input.value, columns: cleanColumns, split,
+      filters: readFilters(), filter_mode: filterMode.input.value,
       include_empty: grain === "document" && output.empty.input.checked,
       csv_escape_formulas: output.csv.input.checked,
     };
@@ -1242,7 +1362,7 @@ async function openReviewJob(id) {
   $("annotation-summary").textContent = "";
   const columns = datasets.find((item) => item.id === job.dataset_id)?.columns ?? [];
   jobOutput = outputEditor($("job-output"), jobViews.get(id) ?? defaultJobView(job),
-    (grain) => exportSources(job.recipe, columns, grain), invalidateExport);
+    (grain) => exportSources(job.recipe, columns, grain), invalidateExport, () => job.recipe.features);
   $("export-provider-note").textContent = "デモ由来の注釈には、レビュー後もデモの出所が記録されます。";
   $("export-provider-note").hidden = job.recipe.provider !== "demo";
   updateReviewMeta();
@@ -1490,7 +1610,7 @@ function loadExportTemplate() {
   if (!template || !job) return;
   const columns = datasets.find((item) => item.id === job.dataset_id)?.columns ?? [];
   jobOutput = outputEditor($("job-output"), template.export_spec,
-    (grain) => exportSources(job.recipe, columns, grain), invalidateExport);
+    (grain) => exportSources(job.recipe, columns, grain), invalidateExport, () => job.recipe.features);
   jobViews.set(job.id, copy(template.export_spec));
   invalidateExport();
   setNotice("テンプレートの出力ビューを適用しました。");

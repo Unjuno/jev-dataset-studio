@@ -646,3 +646,77 @@ def test_export_column_order_and_csv_header_guard(client, app):
         assert next(csv.reader(io.StringIO(data))) == ["z", expected, "a"]
     spec["columns"][0]["name"] = "'  =label"
     assert client.post(url, json={**spec, "format": "csv"}).status_code == 400
+
+
+def test_export_filters_reuse_reviewed_features(client, app):
+    job, spec = run_job(client, app)
+    job_id = job["id"]
+    annotations = client.get(f"/api/jobs/{job_id}/annotations").json()["items"]
+    assert len(annotations) >= 2
+    for item, values in zip(annotations[:2], [
+        {"phenomenon": "other", "observed": False, "importance": 1.0},
+        {"phenomenon": "vibration", "observed": True, "importance": 2.0},
+    ]):
+        response = client.patch(f"/api/annotations/{item['id']}", json={
+            "revision": item["revision"], "decision": "approved", "features": values,
+        })
+        assert response.status_code == 200, response.text
+    spec.update({
+        "selection": "reviewed",
+        "filters": [
+            {"feature_id": "observed", "op": "eq", "value": False},
+            {"feature_id": "importance", "op": "gte", "value": 2.0},
+        ],
+        "filter_mode": "all",
+    })
+    response = client.post(f"/api/jobs/{job_id}/exports", json=spec)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["rows"] == 0
+    assert result["manifest"]["state_eligible_annotations"] == 2
+    assert result["manifest"]["feature_filtered_annotations"] == 2
+    spec["filter_mode"] = "any"
+    response = client.post(f"/api/jobs/{job_id}/exports", json=spec)
+    assert response.status_code == 200, response.text
+    assert response.json()["rows"] == 2
+    spec["filter_mode"] = "all"
+    spec["filters"][1]["value"] = 1.0
+    response = client.post(f"/api/jobs/{job_id}/exports", json=spec)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["rows"] == 1
+    assert result["manifest"]["selected_annotations"] == 1
+    row = json.loads(unzip_response(client, result).read("dataset.jsonl"))
+    assert row["observed"] is False and row["phenomenon"] == "other"
+    assert client.get(f"/api/jobs/{job_id}").json()["request_count"] == job["request_count"]
+
+
+@pytest.mark.parametrize("condition", [
+    {"feature_id": "missing", "op": "is_known"},
+    {"feature_id": "observed", "op": "eq", "value": 1},
+    {"feature_id": "phenomenon", "op": "eq", "value": "invalid"},
+    {"feature_id": "importance", "op": "gte", "value": 3.0},
+    {"feature_id": "importance", "op": "contains", "value": "other"},
+    {"feature_id": "observed", "op": "is_unknown", "value": False},
+    {"feature_id": "observed", "op": "eq"},
+])
+def test_export_rejects_invalid_feature_filter(client, app, condition):
+    job, spec = run_job(client, app)
+    spec["filters"] = [condition]
+    response = client.post(f"/api/jobs/{job['id']}/exports", json=spec)
+    assert response.status_code in {400, 422}, response.text
+
+
+def test_feature_filter_distinguishes_unknown_and_false():
+    from studio.exports import FeatureFilter
+
+    unknown = FeatureFilter(feature_id="flag", op="is_unknown")
+    negative = FeatureFilter(feature_id="flag", op="eq", value=False)
+    contains = FeatureFilter(feature_id="tags", op="contains", value="a")
+    assert unknown.matches({"flag": None})
+    assert not unknown.matches({"flag": False})
+    assert not negative.matches({"flag": None})
+    assert negative.matches({"flag": False})
+    assert contains.matches({"tags": ["a", "b"]})
+    assert not contains.matches({"tags": []})
+    assert not contains.matches({"tags": None})

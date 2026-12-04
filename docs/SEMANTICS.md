@@ -56,3 +56,7 @@ ZIPは作成時の値を保存する不変のファイルです。後のレビ�
 - **まだ保証できないこと**：特定分野での精度、多文脈・別モデルによる改善、請求額の厳密な上限、任意の検証器サービスとの互換性。
 
 HTTP形式の一次資料： [System One](https://docs.typesafe.ai/api/system-one)、[Choice](https://docs.typesafe.ai/primitives/choice)、[Noul](https://docs.typesafe.ai/primitives/noul)、[Score](https://docs.typesafe.ai/primitives/score)。
+
+### 出力時の特徴値フィルター
+
+採用状態の選択を先に適用し、次に保存済みの最新特徴値（人の修正を含む）へ型付き条件を適用する。空の条件リストは従来通り全件を通し、複数条件は AND または OR で結合する。未確定 null は等値・包含・範囲条件に一致しない。空配列、false、0 は確定値である。型不一致、未知の特徴、範囲外スコアは拒否する。文書粒度の include_empty は一致する注釈がない文書も空配列で含む。出力条件は注釈の採用状態を変更しない。条件と状態選択後・特徴選択後の注釈数をマニフェストに記録する。

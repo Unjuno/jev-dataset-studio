@@ -44,12 +44,63 @@ class SplitSpec(BaseModel):
         return self
 
 
+class FeatureFilter(BaseModel):
+    """A typed predicate over a saved, possibly human-corrected annotation."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    feature_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    op: Literal["eq", "contains", "gte", "lte", "is_known", "is_unknown"]
+    value: str | bool | float | None = None
+
+    @model_validator(mode="after")
+    def check_operand(self):
+        if self.op in {"is_known", "is_unknown"}:
+            if self.value is not None:
+                raise ValueError("Known/unknown conditions cannot have a value.")
+        elif self.value is None:
+            raise ValueError("A comparison condition requires a value.")
+        return self
+
+    def validate_feature(self, recipe: Recipe):
+        feature = next((f for f in recipe.features if f.id == self.feature_id), None)
+        if feature is None:
+            raise ValueError(f"Unknown filter feature: {self.feature_id}")
+        if self.op in {"is_known", "is_unknown"}:
+            return
+        if self.op == "eq" and feature.kind in {"choice", "boolean"}:
+            feature.validate_value(self.value)
+        elif self.op == "contains" and feature.kind == "multi_label":
+            feature.validate_value([self.value])
+        elif self.op in {"gte", "lte"} and feature.kind == "score":
+            feature.validate_value(self.value)
+        else:
+            raise ValueError(f"Filter operator {self.op} is incompatible with {feature.kind}: {feature.id}")
+
+    def matches(self, features: dict) -> bool:
+        value = features.get(self.feature_id)
+        if self.op == "is_unknown":
+            return value is None
+        if self.op == "is_known":
+            return value is not None
+        if value is None:
+            return False
+        if self.op == "eq":
+            return value == self.value
+        if self.op == "contains":
+            return self.value in value
+        if self.op == "gte":
+            return value >= self.value
+        return value <= self.value
+
+
 class ExportSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
     format: Literal["jsonl", "csv", "parquet"] = "jsonl"
     grain: Literal["target", "document", "annotation"] = "target"
     selection: Literal["accepted", "reviewed", "all"] = "all"
     columns: list[Column] = Field(min_length=1, max_length=64)
+    filters: list[FeatureFilter] = Field(default_factory=list, max_length=32)
+    filter_mode: Literal["all", "any"] = "all"
     split: SplitSpec = Field(default_factory=SplitSpec)
     include_empty: bool = False
     csv_escape_formulas: bool = True
@@ -62,6 +113,16 @@ class ExportSpec(BaseModel):
         if self.include_empty and self.grain != "document":
             raise ValueError("Empty-source rows can only be included in document grain.")
         return self
+
+    def validate_filters(self, recipe: Recipe):
+        for condition in self.filters:
+            condition.validate_feature(recipe)
+
+    def matches_features(self, features: dict) -> bool:
+        if not self.filters:
+            return True
+        matches = (condition.matches(features) for condition in self.filters)
+        return all(matches) if self.filter_mode == "all" else any(matches)
 
     def validate_roles(self, recipe: Recipe | None = None):
         aliases = {}
@@ -221,6 +282,7 @@ def create_export(database, settings, owner: str, job_id: str, spec: ExportSpec)
             raise LookupError("Job not found.")
         recipe = Recipe.model_validate(job.recipe)
         spec.validate_roles(recipe)
+        spec.validate_filters(recipe)
         dataset = session.get(Dataset, job.dataset_id)
         records = list(session.scalars(select(Record).where(Record.dataset_id == job.dataset_id).order_by(Record.position)))
         query = select(Annotation).where(Annotation.job_id == job_id, Annotation.owner == owner).order_by(
@@ -243,9 +305,14 @@ def create_export(database, settings, owner: str, job_id: str, spec: ExportSpec)
             raise ValueError(f"Output source is not available in this view: {column.source}")
     splits = record_splits(records, recipe, spec.split) if spec.split.enabled else {r.id: "dataset" for r in records}
     grouped = defaultdict(list)
+    state_eligible = 0
+    selected_annotations = 0
     for annotation in annotations:
         if _matches(annotation, spec.selection):
-            grouped[annotation.record_id].append(annotation)
+            state_eligible += 1
+            if spec.matches_features(annotation.features):
+                grouped[annotation.record_id].append(annotation)
+                selected_annotations += 1
     data = defaultdict(list)
     provenance = []
     for record in records:
@@ -288,6 +355,9 @@ def create_export(database, settings, owner: str, job_id: str, spec: ExportSpec)
         "recipe_sha256": canonical_hash(recipe), "export_spec": spec.model_dump(mode="json"),
         "job_status_at_snapshot": job.status, "row_counts": {s: len(r) for s, r in data.items()},
         "annotation_counts": dict(Counter(a.status for a in annotations)),
+        "state_eligible_annotations": state_eligible,
+        "selected_annotations": selected_annotations,
+        "feature_filtered_annotations": state_eligible - selected_annotations,
         "processing_counts": dict(Counter(w.status for w in processing.values())),
         "demo_annotations": sum(a.origin == "demo" for a in annotations),
         "human_reviewed": sum(a.reviewed for a in annotations),
