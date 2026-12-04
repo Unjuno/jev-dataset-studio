@@ -294,6 +294,7 @@ def create_app(settings=None):
     @api.post("/templates")
     def save_template(body: TemplateInput, owner=Depends(workspace)):
         body.export_spec.validate_roles(body.recipe)
+        body.export_spec.validate_filters(body.recipe)
         with database.session() as session:
             template = Template(owner=owner, name=body.name, recipe=body.recipe.model_dump(mode="json"),
                                 export_spec=body.export_spec.model_dump(mode="json"))

@@ -170,3 +170,7 @@ Automated acceptance and model agreement are **not measured accuracy**. Evaluate
 ## License
 
 [MIT](LICENSE). This is an independent project, not an official TypeSafe product.
+
+### 特徴値によるデータセットの再構成
+
+設定またはレビュー・出力画面の「特徴値で出力を絞り込む」で、ラベルの一致、複数ラベルの包含、真偽値、スコアの上下限、確定・未確定を指定できます。AND/ORで組み合わせ、保存済みの注釈から異なる学習データを何度でも出力できます。モデルの再実行は不要です。既存の採用状態による選択は維持され、人の修正後の値が使用されます。条件と選別前後の注釈数はマニフェストに記録されます。

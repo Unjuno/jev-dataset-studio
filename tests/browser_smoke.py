@@ -63,6 +63,13 @@ def main():
             assert response.value.status == 200 and reviewed["reviewed"] and reviewed["origin"] == "demo", reviewed
             output = page.locator("#job-output")
             output.get_by_label("出力する注釈").select_option("reviewed")
+            output.get_by_text("特徴値で出力を絞り込む", exact=True).click()
+            output.get_by_role("button", name="＋ 絞り込み条件", exact=True).click()
+            output.locator("[data-filter-field]").select_option("phenomenon")
+            output.locator("[data-filter-value]").select_option("other")
+            output.get_by_role("button", name="＋ 絞り込み条件", exact=True).click()
+            output.locator("[data-filter-field]").nth(1).select_option("observed")
+            output.locator("[data-filter-value]").nth(1).select_option("false")
             with page.expect_response(lambda r: r.url.endswith("/exports") and r.request.method == "POST") as response:
                 page.locator("#create-export").click()
             export = response.value.json()
@@ -75,6 +82,10 @@ def main():
             assert row["reviewed"] is True and row["origin"] == "demo"
             assert "ブラウザから確認" in archive.read("reviews.jsonl").decode()
             page.screenshot(path=str(artifacts / "desktop-review.png"), full_page=True)
+            output.locator("[data-filter-value]").nth(1).select_option("true")
+            with page.expect_response(lambda r: r.url.endswith("/exports") and r.request.method == "POST") as response:
+                page.locator("#create-export").click()
+            assert response.value.status == 200 and response.value.json()["rows"] == 0
 
             # An input string must remain text, including HTML-like source content.
             page.locator('#navigation a[data-page="recipe"]').click()
